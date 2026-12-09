@@ -1,6 +1,6 @@
 /**
  * Project: IoT-Based Child Tracking and Monitoring System
- * Stage:   NEO-6M GPS + Detailed SIM800L Diagnostics & Single-Test SMS
+ * Stage:   NEO-6M GPS + Reliable SIM800L SMS & Diagnostics
  * Board:   ESP32-WROOM-32 DevKit V1 (30-pin)
  *
  * GPS Wiring (UART2):
@@ -15,13 +15,19 @@
  *   SIM800L GND -> Common ESP32 GND
  *   SIM800L TXD -> ESP32 GPIO26 (RX1)
  *   SIM800L RXD -> ESP32 GPIO27 (TX1)
+ *
+ * Serial Monitor Commands (115200 baud):
+ *   TESTSMS -> Send "ESP32 SIM800L SMS TEST" (independent of GPS)
+ *   SEND    -> Send latest valid GPS coordinates + Google Maps link
+ *   GSM     -> Print SIM800L diagnostics immediately
+ *   SCAN    -> Check RF band (AT+CBAND?) and scan 2G towers (AT+COPS=?)
  */
 
 #include <Arduino.h>
 #include <HardwareSerial.h>
 #include <TinyGPS++.h>
 
-// Replace with the recipient's number before enabling SMS.
+// Replace with the recipient's number (e.g. "+91XXXXXXXXXX") before sending SMS.
 static const char TARGET_PHONE_NUMBER[] = "YOUR_PHONE_NUMBER";
 
 // Serial & UART configuration (fixed GPIO allocation)
@@ -34,7 +40,6 @@ static const int GSM_RX_PIN = 26;  // ESP32 RX1 <- SIM800L TXD
 static const int GSM_TX_PIN = 27;  // ESP32 TX1 -> SIM800L RXD
 static const uint32_t GSM_BAUD = 9600;
 
-// Timing intervals
 static const uint32_t STATUS_PRINT_INTERVAL_MS = 5000;
 static const uint32_t GSM_CHECK_INTERVAL_MS = 10000;
 
@@ -45,7 +50,7 @@ TinyGPSPlus gps;
 uint32_t totalRawGpsBytes = 0;
 uint32_t lastStatusPrintMs = 0;
 uint32_t lastGsmCheckMs = 0;
-bool smsSentOnce = false;
+bool gsmBusy = false;
 
 struct GsmDiagnostics {
     bool modemResponding = false;
@@ -57,17 +62,17 @@ struct GsmDiagnostics {
     int cregStat = -1;
 
     char modemResponse[16] = "NO RESPONSE";
-    char modemInfo[64] = "NOT AVAILABLE";
+    char modemInfo[160] = "NOT AVAILABLE";
     char simDetection[48] = "UNKNOWN";
     char simPinStatus[48] = "UNKNOWN";
-    char simIccid[36] = "NOT AVAILABLE";
+    char simIccid[160] = "NOT AVAILABLE";
     char signalText[24] = "99,99";
     char regStatusText[48] = "UNKNOWN";
     char operatorText[40] = "NOT AVAILABLE";
 
-    char rawCpin[128] = "(not queried)";
-    char rawCsq[96] = "(not queried)";
-    char rawCreg[96] = "(not queried)";
+    char rawCpin[160] = "(not queried)";
+    char rawCsq[160] = "(not queried)";
+    char rawCreg[160] = "(not queried)";
     char diagnosis[192] = "Pending initial check.";
 };
 
@@ -79,11 +84,12 @@ void initGsm();
 void readGpsStream();
 void checkSerialCommands();
 void trimWhitespace(char* str);
+bool waitForModemResponse(const char* expectedToken, uint32_t timeoutMs, char* outBuf, size_t outSize);
 bool sendAtCommand(const char* cmd, const char* expectedToken, uint32_t timeoutMs, char* outBuf, size_t outSize);
 void runGsmDiagnostics();
 void buildGsmDiagnosis();
 void printStatusReport();
-bool sendLocationSms(const char* phoneNumber, double lat, double lon);
+bool sendSmsMessage(const char* phoneNumber, const char* messageBody);
 
 void setup() {
     Serial.begin(USB_BAUD);
@@ -91,7 +97,8 @@ void setup() {
 
     Serial.println();
     Serial.println(F("================================================="));
-    Serial.println(F(" Child Tracker - GPS + SIM800L Diagnostics       "));
+    Serial.println(F(" Child Tracker - GPS + SIM800L SMS Test          "));
+    Serial.println(F(" Commands: TESTSMS | SEND | GSM | SCAN           "));
     Serial.println(F("================================================="));
 
     initGps();
@@ -108,7 +115,7 @@ void loop() {
     readGpsStream();
     checkSerialCommands();
 
-    if (millis() - lastGsmCheckMs >= GSM_CHECK_INTERVAL_MS) {
+    if (!gsmBusy && (millis() - lastGsmCheckMs >= GSM_CHECK_INTERVAL_MS)) {
         lastGsmCheckMs = millis();
         runGsmDiagnostics();
     }
@@ -116,20 +123,6 @@ void loop() {
     if (millis() - lastStatusPrintMs >= STATUS_PRINT_INTERVAL_MS) {
         lastStatusPrintMs = millis();
         printStatusReport();
-    }
-
-    // Send the single test SMS once BOTH GPS fix and GSM registration are confirmed
-    if (!smsSentOnce && gps.location.isValid() && gps.location.age() < 5000 &&
-        gsmDiag.modemResponding && gsmDiag.simReady && gsmDiag.networkRegistered &&
-        strcmp(TARGET_PHONE_NUMBER, "YOUR_PHONE_NUMBER") != 0) {
-        Serial.println(F("[SMS] GPS fix + GSM network ready. Sending single test SMS..."));
-        if (sendLocationSms(TARGET_PHONE_NUMBER, gps.location.lat(), gps.location.lng())) {
-            smsSentOnce = true;
-            Serial.println(F("[SMS] Single test SMS sent! (Type SEND in Serial to resend)"));
-        } else {
-            Serial.println(F("[SMS] Send failed. Will retry on next cycle or type SEND."));
-            delay(2000);
-        }
     }
 }
 
@@ -174,37 +167,60 @@ void checkSerialCommands() {
     if (!Serial.available()) {
         return;
     }
-    char cmdBuf[16] = {0};
+    char cmdBuf[24] = {0};
     size_t len = Serial.readBytesUntil('\n', cmdBuf, sizeof(cmdBuf) - 1);
     cmdBuf[len] = '\0';
     trimWhitespace(cmdBuf);
+    if (cmdBuf[0] == '\0') {
+        return;
+    }
 
-    if (strcasecmp(cmdBuf, "SEND") == 0) {
-        if (!gps.location.isValid()) {
-            Serial.println(F("[CMD] Cannot send SMS: GPS has no valid fix yet."));
-        } else if (!gsmDiag.networkRegistered) {
-            Serial.println(F("[CMD] Cannot send SMS: SIM800L is not registered on 2G network."));
-        } else {
-            Serial.println(F("[CMD] Manual SMS send triggered..."));
-            if (sendLocationSms(TARGET_PHONE_NUMBER, gps.location.lat(), gps.location.lng())) {
-                smsSentOnce = true;
-            }
+    if (strcasecmp(cmdBuf, "GSM") == 0) {
+        runGsmDiagnostics();
+        printStatusReport();
+    } else if (strcasecmp(cmdBuf, "TESTSMS") == 0) {
+        runGsmDiagnostics();
+        if (!gsmDiag.modemResponding || !gsmDiag.simReady || !gsmDiag.networkRegistered) {
+            Serial.println(F("[TESTSMS] Blocked: SIM must be READY and network REGISTERED (1 or 5)."));
+            printStatusReport();
+            return;
         }
+        sendSmsMessage(TARGET_PHONE_NUMBER, "ESP32 SIM800L SMS TEST");
+    } else if (strcasecmp(cmdBuf, "SEND") == 0) {
+        runGsmDiagnostics();
+        if (!gps.location.isValid() || gps.location.age() >= 5000) {
+            Serial.println(F("[SEND] Blocked: No recent valid GPS fix."));
+            return;
+        }
+        if (!gsmDiag.modemResponding || !gsmDiag.simReady || !gsmDiag.networkRegistered) {
+            Serial.println(F("[SEND] Blocked: SIM must be READY and network REGISTERED (1 or 5)."));
+            printStatusReport();
+            return;
+        }
+        char smsBody[160];
+        snprintf(smsBody, sizeof(smsBody),
+                 "Child Tracker Location:\nLat: %.6f\nLon: %.6f\nhttps://maps.google.com/?q=%.6f,%.6f",
+                 gps.location.lat(), gps.location.lng(),
+                 gps.location.lat(), gps.location.lng());
+        sendSmsMessage(TARGET_PHONE_NUMBER, smsBody);
+    } else if (strcasecmp(cmdBuf, "SCAN") == 0) {
+        gsmBusy = true;
+        char scanResp[256];
+        Serial.println(F("[SCAN] Checking RF band (AT+CBAND?)..."));
+        sendAtCommand("AT+CBAND?", "OK", 1500, scanResp, sizeof(scanResp));
+        Serial.printf("AT+CBAND? -> %s\n", scanResp);
+        Serial.println(F("[SCAN] Scanning nearby 2G towers (AT+COPS=?), please wait up to 35s..."));
+        sendAtCommand("AT+COPS=?", "OK", 35000, scanResp, sizeof(scanResp));
+        Serial.printf("AT+COPS=? -> %s\n", scanResp);
+        gsmBusy = false;
+    } else {
+        Serial.printf("[CMD] Unknown command '%s'. Use: TESTSMS | SEND | GSM | SCAN\n", cmdBuf);
     }
 }
 
-bool sendAtCommand(const char* cmd, const char* expectedToken, uint32_t timeoutMs, char* outBuf, size_t outSize) {
-    // Drain stale bytes before sending
-    while (gsmSerial.available() > 0) {
-        gsmSerial.read();
-    }
-
+bool waitForModemResponse(const char* expectedToken, uint32_t timeoutMs, char* outBuf, size_t outSize) {
     if (outBuf && outSize > 0) {
         outBuf[0] = '\0';
-    }
-
-    if (cmd && cmd[0] != '\0') {
-        gsmSerial.println(cmd);
     }
 
     size_t idx = 0;
@@ -212,7 +228,6 @@ bool sendAtCommand(const char* cmd, const char* expectedToken, uint32_t timeoutM
     bool foundExpected = false;
 
     while (millis() - startMs < timeoutMs) {
-        // Keep feeding GPS UART while waiting on SIM800L
         readGpsStream();
 
         while (gsmSerial.available() > 0) {
@@ -225,7 +240,7 @@ bool sendAtCommand(const char* cmd, const char* expectedToken, uint32_t timeoutM
 
         if (outBuf && expectedToken && strstr(outBuf, expectedToken) != nullptr) {
             foundExpected = true;
-            delay(30);
+            delay(40);
             while (gsmSerial.available() > 0 && idx + 1 < outSize) {
                 outBuf[idx++] = static_cast<char>(gsmSerial.read());
                 outBuf[idx] = '\0';
@@ -233,14 +248,15 @@ bool sendAtCommand(const char* cmd, const char* expectedToken, uint32_t timeoutM
             break;
         }
 
-        // Wait for complete "+CME ERROR: ..." or "+CMS ERROR: ..." line before exiting
         if (outBuf && strstr(outBuf, "ERROR") != nullptr) {
             uint32_t errDrainStart = millis();
-            while (millis() - errDrainStart < 120) {
+            while (millis() - errDrainStart < 150) {
                 readGpsStream();
                 while (gsmSerial.available() > 0 && idx + 1 < outSize) {
-                    outBuf[idx++] = static_cast<char>(gsmSerial.read());
+                    char c = static_cast<char>(gsmSerial.read());
+                    outBuf[idx++] = c;
                     outBuf[idx] = '\0';
+                    if (c == '\n') break;
                 }
             }
             break;
@@ -253,10 +269,23 @@ bool sendAtCommand(const char* cmd, const char* expectedToken, uint32_t timeoutM
     return foundExpected;
 }
 
+bool sendAtCommand(const char* cmd, const char* expectedToken, uint32_t timeoutMs, char* outBuf, size_t outSize) {
+    // Only drain stale bytes before sending a brand-new AT command
+    while (gsmSerial.available() > 0) {
+        gsmSerial.read();
+    }
+
+    if (cmd && cmd[0] != '\0') {
+        gsmSerial.println(cmd);
+    }
+
+    return waitForModemResponse(expectedToken, timeoutMs, outBuf, outSize);
+}
+
 void runGsmDiagnostics() {
+    gsmBusy = true;
     char resp[160];
 
-    // 1. Check basic AT responsiveness (retry once)
     gsmDiag.modemResponding = sendAtCommand("AT", "OK", 1000, resp, sizeof(resp));
     if (!gsmDiag.modemResponding) {
         delay(200);
@@ -279,18 +308,15 @@ void runGsmDiagnostics() {
         gsmDiag.simReady = false;
         gsmDiag.networkRegistered = false;
         buildGsmDiagnosis();
+        gsmBusy = false;
         return;
     }
 
     snprintf(gsmDiag.modemResponse, sizeof(gsmDiag.modemResponse), "OK");
-
-    // Disable echo and enable verbose +CME ERROR reporting
     sendAtCommand("ATE0", "OK", 500, resp, sizeof(resp));
     sendAtCommand("AT+CMEE=2", "OK", 500, resp, sizeof(resp));
 
-    // 2. Modem identification (ATI)
     if (sendAtCommand("ATI", "OK", 1000, resp, sizeof(resp))) {
-        // Strip trailing OK for clean single-line display
         char* okPos = strstr(resp, "\nOK");
         if (!okPos) okPos = strstr(resp, "\rOK");
         if (okPos) *okPos = '\0';
@@ -300,7 +326,6 @@ void runGsmDiagnostics() {
         snprintf(gsmDiag.modemInfo, sizeof(gsmDiag.modemInfo), "NOT AVAILABLE");
     }
 
-    // 3. SIM mechanical/electrical insertion check (AT+CSMINS?)
     gsmDiag.simInserted = false;
     if (sendAtCommand("AT+CSMINS?", "OK", 1000, resp, sizeof(resp))) {
         const char* p = strstr(resp, "+CSMINS:");
@@ -314,14 +339,11 @@ void runGsmDiagnostics() {
             } else {
                 snprintf(gsmDiag.simDetection, sizeof(gsmDiag.simDetection), "UNKNOWN (+CSMINS: %d,%d)", nVal, insertedVal);
             }
-        } else {
-            snprintf(gsmDiag.simDetection, sizeof(gsmDiag.simDetection), "UNKNOWN");
         }
     } else {
         snprintf(gsmDiag.simDetection, sizeof(gsmDiag.simDetection), "CSMINS ERROR");
     }
 
-    // 4. SIM ICCID (AT+CCID)
     if (sendAtCommand("AT+CCID", "OK", 1000, resp, sizeof(resp))) {
         char* okPos = strstr(resp, "\nOK");
         if (!okPos) okPos = strstr(resp, "\rOK");
@@ -332,7 +354,6 @@ void runGsmDiagnostics() {
         snprintf(gsmDiag.simIccid, sizeof(gsmDiag.simIccid), "NOT AVAILABLE");
     }
 
-    // 5. SIM PIN / readiness (AT+CPIN?) - store complete raw response
     gsmDiag.simReady = false;
     if (sendAtCommand("AT+CPIN?", "OK", 1200, resp, sizeof(resp))) {
         snprintf(gsmDiag.rawCpin, sizeof(gsmDiag.rawCpin), "%s", resp[0] ? resp : "(empty)");
@@ -349,17 +370,14 @@ void runGsmDiagnostics() {
         }
     } else {
         snprintf(gsmDiag.rawCpin, sizeof(gsmDiag.rawCpin), "%s", resp[0] ? resp : "(timeout / no response)");
-        if (strstr(resp, "SIM not inserted") != nullptr || strstr(resp, "not inserted") != nullptr) {
+        if (strstr(resp, "not inserted") != nullptr) {
             snprintf(gsmDiag.simPinStatus, sizeof(gsmDiag.simPinStatus), "SIM NOT DETECTED");
             snprintf(gsmDiag.simDetection, sizeof(gsmDiag.simDetection), "NOT DETECTED (CME ERROR)");
-        } else if (strstr(resp, "CME ERROR") != nullptr || strstr(resp, "CMS ERROR") != nullptr) {
-            snprintf(gsmDiag.simPinStatus, sizeof(gsmDiag.simPinStatus), "MODEM ERROR (SEE RAW CPIN)");
         } else {
             snprintf(gsmDiag.simPinStatus, sizeof(gsmDiag.simPinStatus), "ERROR (SEE RAW CPIN)");
         }
     }
 
-    // 6. Signal quality (AT+CSQ) - store complete raw response
     gsmDiag.rssi = 99;
     gsmDiag.ber = 99;
     if (sendAtCommand("AT+CSQ", "OK", 1000, resp, sizeof(resp))) {
@@ -375,7 +393,6 @@ void runGsmDiagnostics() {
         snprintf(gsmDiag.signalText, sizeof(gsmDiag.signalText), "ERROR");
     }
 
-    // 7. Network registration (AT+CREG?) - store complete raw response
     gsmDiag.networkRegistered = false;
     gsmDiag.cregStat = -1;
     if (sendAtCommand("AT+CREG?", "OK", 1000, resp, sizeof(resp))) {
@@ -407,7 +424,6 @@ void runGsmDiagnostics() {
         snprintf(gsmDiag.regStatusText, sizeof(gsmDiag.regStatusText), "ERROR");
     }
 
-    // 8. Operator (AT+COPS?)
     if (sendAtCommand("AT+COPS?", "OK", 1000, resp, sizeof(resp))) {
         const char* q1 = strchr(resp, '"');
         const char* q2 = q1 ? strchr(q1 + 1, '"') : nullptr;
@@ -426,6 +442,7 @@ void runGsmDiagnostics() {
     }
 
     buildGsmDiagnosis();
+    gsmBusy = false;
 }
 
 void buildGsmDiagnosis() {
@@ -437,56 +454,82 @@ void buildGsmDiagnosis() {
                  "SIM detection failure (not a network issue yet). Check SIM slot contacts or VSIM power.");
     } else if (!gsmDiag.simReady) {
         snprintf(gsmDiag.diagnosis, sizeof(gsmDiag.diagnosis),
-                 "SIM detected but not READY (see RAW CPIN RESPONSE for exact PIN/CME status).");
+                 "SIM detected but not READY (see RAW CPIN RESPONSE).");
     } else if (gsmDiag.rssi == 0 || gsmDiag.rssi == 99) {
         snprintf(gsmDiag.diagnosis, sizeof(gsmDiag.diagnosis),
-                 "SIM is READY, but signal is 0/99. Verify 2G GSM coverage (no Jio 2G) and GSM antenna.");
+                 "SIM is READY, but signal is 0/99. Verify 2G GSM coverage and antenna.");
     } else if (!gsmDiag.networkRegistered) {
         snprintf(gsmDiag.diagnosis, sizeof(gsmDiag.diagnosis),
-                 "SIM is READY and signal present, but not registered (CREG=%d). Check 2G operator support.",
-                 gsmDiag.cregStat);
+                 "SIM is READY and signal present, but not registered (CREG=%d).", gsmDiag.cregStat);
     } else {
         snprintf(gsmDiag.diagnosis, sizeof(gsmDiag.diagnosis),
                  "Modem, SIM, and 2G network registration are healthy.");
     }
 }
 
-bool sendLocationSms(const char* phoneNumber, double lat, double lon) {
-    char resp[160];
+bool sendSmsMessage(const char* phoneNumber, const char* messageBody) {
+    gsmBusy = true;
+    char resp[256];
+
+    Serial.println();
+    Serial.println(F("========== SMS TRANSMISSION =========="));
+    Serial.printf("MODEM STATUS   : %s\n", gsmDiag.modemResponse);
+    Serial.printf("SIM STATUS     : %s\n", gsmDiag.simPinStatus);
+    Serial.printf("NETWORK STATUS : %s\n", gsmDiag.regStatusText);
+    Serial.printf("SIGNAL STRENGTH: %s\n", gsmDiag.signalText);
 
     if (!phoneNumber || strcmp(phoneNumber, "YOUR_PHONE_NUMBER") == 0) {
-        Serial.println("[SMS ERROR] Set TARGET_PHONE_NUMBER before sending.");
+        Serial.println(F("FINAL RESULT   : FAILED (TARGET_PHONE_NUMBER is still placeholder)"));
+        Serial.println(F("======================================"));
+        gsmBusy = false;
         return false;
     }
 
-    if (!sendAtCommand("AT+CMGF=1", "OK", 1500, resp, sizeof(resp))) {
-        Serial.printf("[SMS ERROR] AT+CMGF=1 failed: %s\n", resp);
+    bool cmgfOk = sendAtCommand("AT+CMGF=1", "OK", 2000, resp, sizeof(resp));
+    Serial.printf("SMS MODE       : %s\n", cmgfOk ? "TEXT (OK)" : resp);
+    if (!cmgfOk) {
+        Serial.println(F("FINAL RESULT   : FAILED (AT+CMGF=1 failed)"));
+        Serial.println(F("======================================"));
+        gsmBusy = false;
         return false;
     }
 
     char cmgsCmd[48];
     snprintf(cmgsCmd, sizeof(cmgsCmd), "AT+CMGS=\"%s\"", phoneNumber);
-    if (!sendAtCommand(cmgsCmd, ">", 3000, resp, sizeof(resp))) {
-        Serial.printf("[SMS ERROR] No '>' prompt for %s: %s\n", phoneNumber, resp);
+    bool promptOk = sendAtCommand(cmgsCmd, ">", 5000, resp, sizeof(resp));
+    Serial.printf("CMGS PROMPT    : %s\n", promptOk ? "RECEIVED (>)" : resp);
+    if (!promptOk) {
+        Serial.println(F("FINAL RESULT   : FAILED (No '>' prompt)"));
+        Serial.println(F("======================================"));
+        gsmBusy = false;
         return false;
     }
 
-    char smsBody[160];
-    snprintf(smsBody, sizeof(smsBody),
-             "Child Tracker Location:\nLat: %.6f\nLon: %.6f\nhttps://maps.google.com/?q=%.6f,%.6f",
-             lat, lon, lat, lon);
-
-    gsmSerial.print(smsBody);
+    gsmSerial.print(messageBody);
+    Serial.println(F("MESSAGE BODY   : SENT"));
     gsmSerial.write(0x1A);  // Ctrl+Z
+    Serial.println(F("CTRL+Z         : SENT (0x1A)"));
 
-    bool sentOk = sendAtCommand("", "OK", 15000, resp, sizeof(resp));
-    if (sentOk) {
-        Serial.printf("[SMS] Modem confirmed: %s\n", resp);
-        return true;
-    } else {
-        Serial.printf("[SMS ERROR] Failed or timed out: %s\n", resp);
-        return false;
+    // Do NOT drain unread bytes: wait directly for +CMGS: <mr> and final OK
+    bool gotOk = waitForModemResponse("OK", 30000, resp, sizeof(resp));
+    const char* cmgsPos = strstr(resp, "+CMGS:");
+    int msgRef = -1;
+    if (cmgsPos) {
+        sscanf(cmgsPos, "+CMGS: %d", &msgRef);
     }
+
+    Serial.printf("MODEM RESPONSE : %s\n", resp[0] ? resp : "(timeout)");
+    if (msgRef >= 0) {
+        Serial.printf("MESSAGE REF    : %d\n", msgRef);
+    } else {
+        Serial.println(F("MESSAGE REF    : NOT AVAILABLE"));
+    }
+
+    bool success = (gotOk && cmgsPos != nullptr);
+    Serial.printf("FINAL RESULT   : %s\n", success ? "SUCCESS (+CMGS + OK confirmed)" : "FAILED");
+    Serial.println(F("======================================"));
+    gsmBusy = false;
+    return success;
 }
 
 void printStatusReport() {
@@ -519,7 +562,6 @@ void printStatusReport() {
     Serial.printf("SIGNAL STRENGTH     : %s\n", gsmDiag.signalText);
     Serial.printf("NETWORK REGISTRATION: %s\n", gsmDiag.regStatusText);
     Serial.printf("OPERATOR            : %s\n", gsmDiag.operatorText);
-    Serial.printf("TEST SMS SENT       : %s\n", smsSentOnce ? "YES" : "NO");
     Serial.println();
     Serial.println(F("RAW CPIN RESPONSE:"));
     Serial.println(gsmDiag.rawCpin);
