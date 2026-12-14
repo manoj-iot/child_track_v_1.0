@@ -22,14 +22,19 @@ An ESP32-based GPS and GSM tracking prototype that reads location data from a NE
 
 ## Wiring
 
-| ESP32 | Peripheral |
-| --- | --- |
-| GPIO16 | GPS TX |
-| GPIO17 | GPS RX |
-| GPIO26 | SIM800L TX |
-| GPIO27 | SIM800L RX |
-| GPIO25 | SIM800L RST |
-| GND | GPS GND, SIM800L GND, ESP32 GND |
+| ESP32 board pin label | ESP32 GPIO | Peripheral |
+| --- | --- | --- |
+| RX2 | GPIO16 | GPS TX |
+| TX2 | GPIO17 | GPS RX |
+| D26 | GPIO26 | SIM800L TX |
+| D27 | GPIO27 | SIM800L RX |
+| D25 | GPIO25 | SIM800L RST |
+| GND | GND | GPS GND, SIM800L GND, ESP32 GND |
+
+On the pictured ESP32-WROOM-32 board, the D-number labels match the GPIO
+numbers (for example, D25 is GPIO25). GPIO16 and GPIO17 are labeled RX2 and
+TX2 on the board rather than D16 and D17. Connect each module's TX to the
+ESP32's RX pin and each module's RX to the ESP32's TX pin.
 
 Do not power the SIM800L directly from an ESP32 GPIO or the ESP32 3.3 V rail. Use a supply rated for burst GSM currents and connect all grounds together.
 
