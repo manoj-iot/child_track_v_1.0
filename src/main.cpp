@@ -27,11 +27,12 @@ static const int GSM_RST_PIN = 25;
 
 static const uint32_t STATUS_PRINT_INTERVAL_MS = 30000;
 static const uint32_t GSM_CHECK_INTERVAL_MS = 30000;
-static const uint32_t NETWORK_SELECTION_RETRY_MS = 300000;
+static const uint32_t NETWORK_SELECTION_RETRY_MS = 600000;
+static const uint32_t NETWORK_SELECTION_TIMEOUT_MS = 180000;
 static const uint32_t NETWORK_REGISTRATION_TIMEOUT_MS = 180000;
 static const uint32_t NETWORK_REGISTRATION_POLL_MS = 2000;
 static const uint8_t MODEM_STARTUP_RETRY_COUNT = 12;
-static const uint8_t SIM_READY_RETRY_COUNT = 8;
+static const uint8_t SIM_READY_RETRY_COUNT = 12;
 
 HardwareSerial gpsSerial(2);
 HardwareSerial gsmSerial(1);
@@ -44,6 +45,8 @@ uint32_t lastNetworkSelectionMs = 0;
 bool gsmBusy = false;
 bool bandInfoAvailable = false;
 bool networkSelectionTried = false;
+bool modemNeedsReconfigure = true;
+bool bandConfigApplied = false;
 uint8_t modemRestartCount = 0;
 uint8_t powerWarningCount = 0;
 
@@ -66,6 +69,7 @@ struct GsmDiagnostics {
     int rssi = 99;
     int ber = 99;
     int cregStat = -1;
+    int cfunState = -1;
     SimState simState = SimState::UNKNOWN;
 
     char modemResponse[16] = "NO RESPONSE";
@@ -80,6 +84,7 @@ struct GsmDiagnostics {
     char supportedBands[512] = "NOT QUERIED";
     char powerStatusText[256] = "NOT QUERIED";
     char smscText[256] = "NOT QUERIED";
+    char cfunText[32] = "NOT QUERIED";
 
     char rawCpin[256] = "(not queried)";
     char rawCsq[256] = "(not queried)";
@@ -92,7 +97,9 @@ GsmDiagnostics gsmDiag;
 void initGps();
 void initGsm();
 void readGpsStream();
+void delayWithGps(uint32_t durationMs);
 void checkSerialCommands();
+void handleSerialCommand(const char* cmdBuf);
 void trimWhitespace(char* str);
 void drainGsm();
 void copyText(char* destination, size_t destinationSize, const char* source);
@@ -108,6 +115,9 @@ SimState parseSimState(const char* response);
 SimState waitForSimState(char* outBuf, size_t outSize);
 bool parseCregStatus(const char* response, int& status);
 void updateNetworkRegistration(const char* response);
+void ensureModemConfigured();
+void ensureBandConfiguration();
+void requestNetworkSelectionIfNeeded();
 void queryBandInformation(char* outBuf, size_t outSize);
 void runGsmDiagnostics();
 void runLightGsmCheck();
@@ -159,6 +169,11 @@ void initGps() {
 }
 
 void initGsm() {
+    // Drive RST high before the UART opens so a floating reset pin cannot
+    // hold the modem in reset at boot.
+    pinMode(GSM_RST_PIN, OUTPUT);
+    digitalWrite(GSM_RST_PIN, HIGH);
+
     gsmSerial.setRxBufferSize(1024);
     gsmSerial.begin(GSM_BAUD, SERIAL_8N1, GSM_RX_PIN, GSM_TX_PIN);
     Serial.printf("[GSM] UART1 initialized (RX=GPIO%d, TX=GPIO%d, %lu baud)\n",
@@ -170,6 +185,16 @@ void readGpsStream() {
         char c = static_cast<char>(gpsSerial.read());
         totalRawGpsBytes++;
         gps.encode(c);
+    }
+}
+
+// Keeps the NEO-6M stream drained during long GSM waits. At 9600 baud the
+// 1024-byte RX buffer overflows after ~1 s, so plain delay() loses fixes.
+void delayWithGps(uint32_t durationMs) {
+    uint32_t startMs = millis();
+    while (millis() - startMs < durationMs) {
+        readGpsStream();
+        delay(5);
     }
 }
 
@@ -201,19 +226,7 @@ void drainGsm() {
     }
 }
 
-void checkSerialCommands() {
-    if (!Serial.available()) {
-        return;
-    }
-
-    char cmdBuf[24] = {0};
-    size_t len = Serial.readBytesUntil('\n', cmdBuf, sizeof(cmdBuf) - 1);
-    cmdBuf[len] = '\0';
-    trimWhitespace(cmdBuf);
-    if (cmdBuf[0] == '\0') {
-        return;
-    }
-
+void handleSerialCommand(const char* cmdBuf) {
     if (strcasecmp(cmdBuf, "GSM") == 0) {
         if (gsmBusy) {
             Serial.println(F("[GSM] Busy; try again after the current operation."));
@@ -291,6 +304,33 @@ void checkSerialCommands() {
     }
 }
 
+// Non-blocking line reader. Serial.readBytesUntil() used to stall the main
+// loop (and the GPS parser) for the stream timeout on every partial line.
+void checkSerialCommands() {
+    static char incoming[24];
+    static size_t incomingLength = 0;
+
+    while (Serial.available() > 0) {
+        char c = static_cast<char>(Serial.read());
+        if (c == '\r' || c == '\n') {
+            if (incomingLength == 0) {
+                continue;
+            }
+            incoming[incomingLength] = '\0';
+            incomingLength = 0;
+
+            char cmdBuf[24];
+            copyText(cmdBuf, sizeof(cmdBuf), incoming);
+            trimWhitespace(cmdBuf);
+            if (cmdBuf[0] != '\0') {
+                handleSerialCommand(cmdBuf);
+            }
+        } else if (incomingLength + 1 < sizeof(incoming)) {
+            incoming[incomingLength++] = c;
+        }
+    }
+}
+
 void copyText(char* destination, size_t destinationSize, const char* source) {
     if (!destination || destinationSize == 0) {
         return;
@@ -322,7 +362,7 @@ bool waitForModemResponse(const char* expectedToken, uint32_t timeoutMs,
     bool foundExpected = false;
     bool restartSeen = false;
     bool powerWarningSeen = false;
-    char line[64] = {0};
+    char line[192] = {0};
     size_t lineLength = 0;
     char tail[17] = {0};
     size_t tailLength = 0;
@@ -361,11 +401,13 @@ bool waitForModemResponse(const char* expectedToken, uint32_t timeoutMs,
                     if (strstr(line, "RDY") != nullptr && !restartSeen) {
                         restartSeen = true;
                         modemRestartCount++;
+                        modemNeedsReconfigure = true;
                         gsmDiag.simReady = false;
                         gsmDiag.simInserted = false;
                         gsmDiag.simState = SimState::UNKNOWN;
                         gsmDiag.networkRegistered = false;
                         gsmDiag.cregStat = -1;
+                        gsmDiag.cfunState = -1;
                         networkSelectionTried = false;
                     }
                     if ((strstr(line, "UNDER-VOLTAGE") != nullptr ||
@@ -455,6 +497,7 @@ bool waitForModemReady(char* outBuf, size_t outSize) {
 
 void resetModem() {
     Serial.println(F("[GSM] Modem did not answer; pulsing RST."));
+    modemNeedsReconfigure = true;
     pinMode(GSM_RST_PIN, OUTPUT);
     digitalWrite(GSM_RST_PIN, LOW);
     delay(100);
@@ -509,6 +552,23 @@ SimState parseSimState(const char* response) {
         strstr(response, "SIM BUSY") != nullptr) {
         return SimState::BUSY;
     }
+    // Numeric +CME ERROR codes, used before AT+CMEE=2 takes effect (for
+    // example right after a modem restart).
+    if (strstr(response, "+CME ERROR: 10") != nullptr) {
+        return SimState::NOT_INSERTED;
+    }
+    if (strstr(response, "+CME ERROR: 11") != nullptr) {
+        return SimState::PIN_REQUIRED;
+    }
+    if (strstr(response, "+CME ERROR: 12") != nullptr) {
+        return SimState::PUK_REQUIRED;
+    }
+    if (strstr(response, "+CME ERROR: 13") != nullptr) {
+        return SimState::FAILED;
+    }
+    if (strstr(response, "+CME ERROR: 14") != nullptr) {
+        return SimState::BUSY;
+    }
     return SimState::FAILED;
 }
 
@@ -532,7 +592,7 @@ SimState waitForSimState(char* outBuf, size_t outSize) {
             }
             lastState = state;
         }
-        delay(1500);
+        delayWithGps(1500);
     }
     return lastState;
 }
@@ -544,13 +604,24 @@ bool parseCregStatus(const char* response, int& status) {
     const char* cursor = response;
     bool found = false;
     while ((cursor = strstr(cursor, "+CREG:")) != nullptr) {
-        int nVal = 0;
-        int parsedStatus = -1;
-        if (sscanf(cursor, "+CREG: %d,%d", &nVal, &parsedStatus) == 2) {
-            status = parsedStatus;
+        const char* values = cursor + 6;
+        while (*values == ' ') {
+            values++;
+        }
+
+        int first = -1;
+        int second = -1;
+        int parsed = sscanf(values, "%d,%d", &first, &second);
+        if (parsed == 2) {
+            // Read response: +CREG: <n>,<stat>[,...]
+            status = second;
+            found = true;
+        } else if (parsed == 1) {
+            // Unsolicited form: +CREG: <stat> (AT+CREG=1/2 is enabled)
+            status = first;
             found = true;
         }
-        cursor += 6;
+        cursor = values;
     }
     return found;
 }
@@ -598,8 +669,95 @@ void updateNetworkRegistration(const char* response) {
     }
 }
 
+// Applies the settings that are lost on every SIM800L reset (RDY): echo off,
+// verbose errors, registration URCs and RF functionality.
+void ensureModemConfigured() {
+    if (!modemNeedsReconfigure) {
+        return;
+    }
+
+    // Clear the flag first: if a command below makes the modem reboot, the
+    // RDY handler in waitForModemResponse() sets it again for the next pass.
+    modemNeedsReconfigure = false;
+
+    char response[256];
+    sendAtCommand("ATE0", "OK", 500, response, sizeof(response));
+    sendAtCommand("AT+CMEE=2", "OK", 500, response, sizeof(response));
+    // Enable registration URCs so status changes reach the parser.
+    sendAtCommand("AT+CREG=2", "OK", 1000, response, sizeof(response));
+
+    // A stored CFUN=0 (minimum) or CFUN=4 (RF disabled) survives power
+    // cycles and silently prevents any network registration.
+    gsmDiag.cfunState = -1;
+    if (sendAtCommand("AT+CFUN?", "OK", 2000, response, sizeof(response))) {
+        const char* p = strstr(response, "+CFUN:");
+        if (p) {
+            sscanf(p, "+CFUN: %d", &gsmDiag.cfunState);
+        }
+    }
+    if (gsmDiag.cfunState != 1) {
+        Serial.printf("[GSM] CFUN is %d; forcing full functionality "
+                      "(AT+CFUN=1)...\n", gsmDiag.cfunState);
+        if (sendAtCommand("AT+CFUN=1", "OK", 10000,
+                          response, sizeof(response))) {
+            delayWithGps(2000);
+            gsmDiag.cfunState = 1;
+        }
+    }
+
+    if (gsmDiag.cfunState == 1) {
+        copyText(gsmDiag.cfunText, sizeof(gsmDiag.cfunText), "FULL (1)");
+    } else if (gsmDiag.cfunState < 0) {
+        copyText(gsmDiag.cfunText, sizeof(gsmDiag.cfunText), "UNKNOWN");
+    } else {
+        snprintf(gsmDiag.cfunText, sizeof(gsmDiag.cfunText),
+                 "NOT FULL (%d)", gsmDiag.cfunState);
+    }
+}
+
+// Writes the quad-band setting once per boot if the modem is restricted to a
+// single band. The SIM800 parameter is the quoted string "ALL_BAND";
+// "ALL_MODE" is not valid and returns +CME ERROR.
+void ensureBandConfiguration() {
+    if (bandConfigApplied) {
+        return;
+    }
+
+    char response[384];
+    if (!sendAtCommand("AT+CBAND?", "OK", 2000, response, sizeof(response))) {
+        if (response[0] == '\0') {
+            // No answer at all: retry on the next pass.
+            return;
+        }
+        // Firmware answered but does not support CBAND; leave it alone.
+        bandConfigApplied = true;
+        return;
+    }
+
+    const char* band = strstr(response, "+CBAND:");
+    if (band != nullptr && strstr(band, "ALL_BAND") != nullptr) {
+        bandConfigApplied = true;
+        return;
+    }
+
+    Serial.println(F("[GSM] Forcing quad-band operation "
+                     "(AT+CBAND=\"ALL_BAND\")..."));
+    if (sendAtCommand("AT+CBAND=\"ALL_BAND\"", "OK", 5000,
+                      response, sizeof(response))) {
+        Serial.println(F("[GSM] Band set to ALL_BAND."));
+    } else if (response[0] == '\0') {
+        // Timeout: the modem may be rebooting after the write. Keep the
+        // flag clear so a later pass re-reads the band.
+        return;
+    } else {
+        Serial.println(F("[GSM] Band write rejected; firmware may handle "
+                         "bands automatically."));
+    }
+    bandConfigApplied = true;
+}
+
 void requestNetworkSelectionIfNeeded() {
-    if (!gsmDiag.simReady) {
+    if (!gsmDiag.modemResponding || !gsmDiag.simReady) {
         return;
     }
 
@@ -610,6 +768,9 @@ void requestNetworkSelectionIfNeeded() {
         return;
     }
 
+    // Never re-issue AT+COPS=0 while a previous PLMN search may still be
+    // running: doing so aborts and restarts the search, which can keep CREG
+    // at 2 forever on a weak 2G cell.
     if (!initialSelection &&
         millis() - lastNetworkSelectionMs < NETWORK_SELECTION_RETRY_MS) {
         return;
@@ -618,12 +779,13 @@ void requestNetworkSelectionIfNeeded() {
     char response[512];
     lastNetworkSelectionMs = millis();
     networkSelectionTried = true;
-    // Let the modem search across the bands it supports instead of
-    // assuming that the local 2G tower is only on EGSM 900 MHz.
-    sendAtCommand("AT+CBAND=ALL_MODE", "OK", 3000,
-                  response, sizeof(response));
-    Serial.println(F("[GSM] Requesting automatic 2G network selection..."));
-    sendAtCommand("AT+COPS=0", "OK", 30000, response, sizeof(response));
+    Serial.println(F("[GSM] Requesting automatic 2G network selection "
+                     "(AT+COPS=0)..."));
+    if (!sendAtCommand("AT+COPS=0", "OK", NETWORK_SELECTION_TIMEOUT_MS,
+                       response, sizeof(response))) {
+        Serial.println(F("[GSM] AT+COPS=0 did not confirm in time; "
+                         "continuing to poll CREG."));
+    }
 }
 
 void queryBandInformation(char* outBuf, size_t outSize) {
@@ -685,6 +847,8 @@ void runGsmDiagnostics() {
                  "(no modem response)");
         snprintf(gsmDiag.rawCreg, sizeof(gsmDiag.rawCreg),
                  "(no modem response)");
+        gsmDiag.cfunState = -1;
+        snprintf(gsmDiag.cfunText, sizeof(gsmDiag.cfunText), "UNKNOWN");
         gsmDiag.simInserted = false;
         gsmDiag.simReady = false;
         gsmDiag.networkRegistered = false;
@@ -694,10 +858,11 @@ void runGsmDiagnostics() {
     }
 
     snprintf(gsmDiag.modemResponse, sizeof(gsmDiag.modemResponse), "OK");
-    sendAtCommand("ATE0", "OK", 500, resp, sizeof(resp));
-    sendAtCommand("AT+CMEE=2", "OK", 500, resp, sizeof(resp));
-    // Disable unsolicited CREG lines; AT+CREG? remains authoritative.
-    sendAtCommand("AT+CREG=0", "OK", 1000, resp, sizeof(resp));
+
+    // ATE0 / AT+CMEE / AT+CREG / AT+CFUN are not persisted across resets, so
+    // they are re-applied every time the modem (re)starts.
+    ensureModemConfigured();
+    ensureBandConfiguration();
 
     if (!bandInfoAvailable) {
         queryBandInformation(resp, sizeof(resp));
@@ -794,6 +959,12 @@ void runGsmDiagnostics() {
                 snprintf(gsmDiag.simDetection, sizeof(gsmDiag.simDetection),
                          "UNKNOWN (+CSMINS: %d,%d)", nVal, insertedVal);
             }
+            if (insertedVal == 1 &&
+                (gsmDiag.simState == SimState::FAILED ||
+                 gsmDiag.simState == SimState::UNKNOWN)) {
+                // Card is physically present but not answering CPIN.
+                gsmDiag.simInserted = true;
+            }
         } else {
             snprintf(gsmDiag.simDetection, sizeof(gsmDiag.simDetection),
                      "PARSE ERROR");
@@ -877,7 +1048,8 @@ void runGsmDiagnostics() {
     }
 
     if (sendAtCommand("AT+COPS?", "OK", 1000, resp, sizeof(resp))) {
-        const char* q1 = strchr(resp, '"');
+        const char* cops = strstr(resp, "+COPS:");
+        const char* q1 = cops ? strchr(cops, '"') : nullptr;
         const char* q2 = q1 ? strchr(q1 + 1, '"') : nullptr;
         if (q1 && q2 && q2 > q1 + 1) {
             size_t copyLen = static_cast<size_t>(q2 - q1 - 1);
@@ -924,6 +1096,10 @@ void runLightGsmCheck() {
     }
 
     snprintf(gsmDiag.modemResponse, sizeof(gsmDiag.modemResponse), "OK");
+
+    // Re-apply ATE0/CMEE/CREG/CFUN if the modem restarted since the last pass.
+    ensureModemConfigured();
+    ensureBandConfiguration();
 
     if (sendAtCommand("AT+CPIN?", "OK", 2500, resp, sizeof(resp))) {
         gsmDiag.simState = parseSimState(resp);
@@ -1004,7 +1180,8 @@ void runLightGsmCheck() {
     requestNetworkSelectionIfNeeded();
 
     if (sendAtCommand("AT+COPS?", "OK", 1000, resp, sizeof(resp))) {
-        const char* q1 = strchr(resp, '"');
+        const char* cops = strstr(resp, "+COPS:");
+        const char* q1 = cops ? strchr(cops, '"') : nullptr;
         const char* q2 = q1 ? strchr(q1 + 1, '"') : nullptr;
         if (q1 && q2 && q2 > q1 + 1) {
             size_t copyLen = static_cast<size_t>(q2 - q1 - 1);
@@ -1017,6 +1194,9 @@ void runLightGsmCheck() {
             snprintf(gsmDiag.operatorText, sizeof(gsmDiag.operatorText),
                      "NOT AVAILABLE");
         }
+    } else {
+        snprintf(gsmDiag.operatorText, sizeof(gsmDiag.operatorText),
+                 "NOT AVAILABLE");
     }
 
     buildGsmDiagnosis();
@@ -1026,6 +1206,10 @@ void runLightGsmCheck() {
 bool waitForNetworkRegistration(uint32_t timeoutMs) {
     uint32_t startMs = millis();
     uint32_t lastPollMs = 0;
+
+    // The modem may have restarted while we were idle; make sure RF is on
+    // before waiting for registration.
+    ensureModemConfigured();
 
     Serial.println(F("[GSM] Waiting for network registration (1 or 5)..."));
     while (millis() - startMs < timeoutMs) {
@@ -1079,6 +1263,16 @@ void buildGsmDiagnosis() {
     } else if (!gsmDiag.simReady) {
         snprintf(gsmDiag.diagnosis, sizeof(gsmDiag.diagnosis),
                  "SIM is not READY (see RAW CPIN RESPONSE).");
+    } else if (gsmDiag.cfunState >= 0 && gsmDiag.cfunState != 1) {
+        snprintf(gsmDiag.diagnosis, sizeof(gsmDiag.diagnosis),
+                 "RF is disabled (CFUN=%d). Registration is impossible "
+                 "until AT+CFUN=1 succeeds.", gsmDiag.cfunState);
+    } else if (gsmDiag.cregStat == 3) {
+        snprintf(gsmDiag.diagnosis, sizeof(gsmDiag.diagnosis),
+                 "Network registration was denied by the selected operator.");
+    } else if (gsmDiag.cregStat == 2) {
+        snprintf(gsmDiag.diagnosis, sizeof(gsmDiag.diagnosis),
+                 "SIM is READY and searching for a compatible 2G network.");
     } else if (gsmDiag.rssi == 0) {
         snprintf(gsmDiag.diagnosis, sizeof(gsmDiag.diagnosis),
                  "SIM is READY but RSSI 0 means no measurable signal "
@@ -1087,12 +1281,6 @@ void buildGsmDiagnosis() {
         snprintf(gsmDiag.diagnosis, sizeof(gsmDiag.diagnosis),
                  "SIM is READY but RSSI 99 means signal is unknown or "
                  "not detectable.");
-    } else if (gsmDiag.cregStat == 2) {
-        snprintf(gsmDiag.diagnosis, sizeof(gsmDiag.diagnosis),
-                 "SIM is READY and searching for a compatible 2G network.");
-    } else if (gsmDiag.cregStat == 3) {
-        snprintf(gsmDiag.diagnosis, sizeof(gsmDiag.diagnosis),
-                 "Network registration was denied by the selected operator.");
     } else if (gsmDiag.cregStat == 4) {
         snprintf(gsmDiag.diagnosis, sizeof(gsmDiag.diagnosis),
                  "Network registration status is unknown.");
@@ -1129,6 +1317,24 @@ bool sendSmsMessage(const char* phoneNumber, const char* messageBody) {
         Serial.println(F("======================================"));
         gsmBusy = false;
         return false;
+    }
+
+    // Without a service centre address on the SIM, AT+CMGS fails with
+    // +CMS ERROR 330 even when the modem is registered.
+    if (sendAtCommand("AT+CSCA?", "OK", 2000, resp, sizeof(resp))) {
+        const char* sca = strstr(resp, "+CSCA:");
+        bool haveSmsc = false;
+        if (sca) {
+            const char* p = sca + 6;
+            while (*p == ' ' || *p == '"') {
+                p++;
+            }
+            haveSmsc = *p >= '0' && *p <= '9';
+        }
+        if (!haveSmsc) {
+            Serial.println(F("WARNING        : No SMSC stored on the SIM; "
+                             "AT+CMGS will fail with +CMS ERROR 330."));
+        }
     }
 
     bool cscsOk = sendAtCommand("AT+CSCS=\"GSM\"", "OK", 2000,
@@ -1224,6 +1430,7 @@ void printStatusReport() {
     Serial.println(F("========== SIM800L DIAGNOSTICS =========="));
     Serial.printf("MODEM RESPONSE      : %s\n", gsmDiag.modemResponse);
     Serial.printf("MODEM INFO (ATI)    : %s\n", gsmDiag.modemInfo);
+    Serial.printf("FUNCTIONALITY (CFUN): %s\n", gsmDiag.cfunText);
     Serial.printf("MODEM RESTART COUNT : %u\n", modemRestartCount);
     Serial.printf("POWER STATUS        : %s\n", gsmDiag.powerStatusText);
     Serial.printf("POWER WARNINGS      : %u\n", powerWarningCount);
